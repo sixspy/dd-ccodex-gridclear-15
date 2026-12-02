@@ -101,6 +101,7 @@ createApp({
     const units = ref([]);
     const participantRows = ref([]);
     const auditRows = ref([]);
+    const settlementLinks = ref(null);
     const stubErr = ref("");
     const bidForm = ref({
       unit_code: "U-GAS-04",
@@ -258,6 +259,7 @@ createApp({
     }
     async function loadAudits() {
       auditRows.value = (await api.audits()).items;
+      settlementLinks.value = await api.settlementLinks(selectedPeriod.value || undefined);
     }
 
     async function doCloseGate() {
@@ -303,9 +305,10 @@ createApp({
     async function doPostFormal() {
       try {
         await api.postFormal(selectedPeriod.value);
-        flashOk("正式结算已入账");
+        flashOk("正式结算已入账（操作者随行）");
         await loadLedger();
         await loadPeriodBoard();
+        await loadAudits();
       } catch (e) {
         flashErr(e);
       }
@@ -313,8 +316,9 @@ createApp({
     async function doPromote() {
       try {
         await api.post("/api/settlements/promote", { period_id: selectedPeriod.value });
-        flashOk("草案已升正");
+        flashOk("草案已升正（操作者随行）");
         await loadLedger();
+        await loadAudits();
       } catch (e) {
         flashErr(e);
       }
@@ -406,6 +410,7 @@ createApp({
       units,
       participantRows,
       auditRows,
+      settlementLinks,
       stubErr,
       canDispatch,
       canTrade,

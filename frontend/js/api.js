@@ -50,6 +50,8 @@ export function createApi(tokenRef) {
       request(`/api/congestion/${pid}/lock`, { method: "POST", body: { remark } }),
     imbalance: () => request("/api/imbalance/list"),
     audits: () => request("/api/audit/logs"),
+    settlementLinks: (periodId) =>
+      request("/api/audit/settlement_links" + (periodId ? `?period_id=${periodId}` : "")),
     runs: () => request("/api/clearings/runs"),
   };
 }

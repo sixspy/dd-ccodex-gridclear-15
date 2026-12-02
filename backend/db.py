@@ -216,6 +216,10 @@ def write_audit(
     target: str,
     payload: dict | None = None,
 ) -> None:
+    actor = (actor or "").strip()
+    if not actor:
+        # 无操作者审计禁落正式结算：审计行缺操作者一律视为事务失败。
+        raise ValueError("审计操作者不可为空")
     conn.execute(
         """INSERT INTO audit_logs(actor,action,target,detail_json,created_at)
            VALUES (?,?,?,?,?)""",
@@ -445,3 +449,115 @@ def congestion_is_locked(conn: sqlite3.Connection, period_id: int) -> bool:
         "SELECT locked FROM congestion_locks WHERE period_id=?", (period_id,)
     ).fetchone()
     return bool(row and row["locked"] == 1)
+
+
+# ---------------------------------------------------------------- 审计结算卡位
+CONTENTION_KEY = "审计结算卡位"
+
+
+def contention_lock_key(period_id: int, lock_key: str = CONTENTION_KEY) -> str:
+    """按交割时段把「审计结算卡位」落到 row_locks 的单一键上。"""
+    return f"{lock_key}:period:{period_id}"
+
+
+def try_claim_contention(
+    conn: sqlite3.Connection, key: str, user: str
+) -> bool:
+    """抢「审计结算卡位」：内联 INSERT 唯一键冲突即败，靠 SQLite 写锁串行化。
+
+    先于正式结算落笔执行；败方本函数内不做任何业务写，由调用方只记痕。
+    """
+    try:
+        conn.execute(
+            "INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds) VALUES (?,?,?,?)",
+            (key, user, now_iso(), 300),
+        )
+    except (sqlite3.IntegrityError, sqlite3.OperationalError):
+        # 唯一键冲突或旁路写锁争用：均判败，调用方只记痕。
+        return False
+    return True
+
+
+def release_contention(conn: sqlite3.Connection, key: str, user: str) -> None:
+    conn.execute(
+        "DELETE FROM row_locks WHERE lock_key=? AND holder=?", (key, user)
+    )
+
+
+def contention_holder(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute(
+        "SELECT holder FROM row_locks WHERE lock_key=?", (key,)
+    ).fetchone()
+    return row["holder"] if row else None
+
+
+# -------------------------------------------------------- 操作者栏与结算行对账
+_ACTION_FOR_ENTRY = {
+    "formal": ("正式结算入账", "草案升正"),
+    "draft": ("结算草案",),
+}
+
+
+def settlement_audit_links(
+    conn: sqlite3.Connection, period_id: int | None = None
+) -> dict[str, Any]:
+    """审计操作者栏 vs 结算正式行：空操作者显形为「缺操作者」，禁占位洗白。"""
+    base_sql = """SELECT se.id AS settlement_id, se.period_id, se.unit_code,
+                         se.entry_kind, se.created_by, se.created_at, se.snapshot_id
+                  FROM settlement_entries se"""
+    if period_id is None:
+        rows = conn.execute(base_sql + " ORDER BY se.id").fetchall()
+        audit_cond = "1=1"
+        audit_params: tuple = ()
+    else:
+        rows = conn.execute(
+            base_sql + " WHERE se.period_id=? ORDER BY se.id", (period_id,)
+        ).fetchall()
+        audit_cond = "(target LIKE 'period:%' AND CAST(substr(target,8) AS INTEGER)=?)"
+        audit_params = (period_id,)
+
+    # 同页、同时段内的审计动作与其操作者；未归属的审计行也算可疑痕迹。
+    audit_rows = conn.execute(
+        "SELECT actor, action FROM audit_logs"
+        " WHERE action IN ('正式结算入账','草案升正','结算草案') AND " + audit_cond,
+        audit_params,
+    ).fetchall()
+    audited_actions = {(r["action"], (r["actor"] or "").strip()) for r in audit_rows}
+    blank_audit = any((r["actor"] or "").strip() == "" for r in audit_rows)
+
+    items: list[dict[str, Any]] = []
+    audited_count = 0
+    unattributed_count = 0
+    for r in rows:
+        operator = (r["created_by"] or "").strip()
+        expected = _ACTION_FOR_ENTRY.get(r["entry_kind"], ())
+        has_trace = any((act, operator) in audited_actions for act in expected) if operator else False
+        if operator == "":
+            verdict = "缺操作者"
+            unattributed_count += 1
+        elif not has_trace:
+            verdict = "操作者不符"
+            unattributed_count += 1
+        else:
+            verdict = "已审"
+            audited_count += 1
+        items.append(
+            {
+                **dict(r),
+                "operator": operator,
+                "expected_actions": list(expected),
+                "audited": verdict == "已审",
+                "verdict": verdict,
+            }
+        )
+
+    if blank_audit:
+        # 同页出现空操作者审计行：即便结算行非空，也单列未归属以供监察追查。
+        unattributed_count = max(unattributed_count, 1)
+
+    return {
+        "items": items,
+        "audited_count": audited_count,
+        "unattributed_count": unattributed_count,
+        "period_id": period_id,
+    }

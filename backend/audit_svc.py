@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 
 from auth import AuthHeader, require_user
-from db import connect
+from db import connect, settlement_audit_links
 
 router = APIRouter(tags=["audit"])
 
@@ -20,6 +20,12 @@ def _rows_to_items(rows) -> list[dict]:
         if item.get("detail_json"):
             # 保持 JSON 字符串，由前端按需解析
             pass
+        # 操作者栏空串原样保留，另加归属标记供监察页显形，禁以占位符洗成「已审」。
+        actor_raw = item.get("actor")
+        if "actor" in item:
+            blank = (actor_raw or "").strip() == ""
+            item["actor_missing"] = blank
+            item["attribution"] = "缺操作者" if blank else "已记"
         out.append(item)
     return out
 
@@ -89,6 +95,15 @@ def clearing_action_summary(authorization: AuthHeader, trade_date: str | None = 
             rows = conn.execute(
                 f"""SELECT action, COUNT(*) cnt FROM audit_logs
                     WHERE action IN ({",".join("?"*len(_CLEARING_ACTIONS))})
+                    AND trim(actor) <> ''
+                    AND (target LIKE 'period:%' AND CAST(substr(target,8) AS INTEGER) IN ({placeholders}))
+                    GROUP BY action ORDER BY cnt DESC""",
+                (*_CLEARING_ACTIONS, *period_ids),
+            ).fetchall()
+            unattributed = conn.execute(
+                f"""SELECT action, COUNT(*) cnt FROM audit_logs
+                    WHERE action IN ({",".join("?"*len(_CLEARING_ACTIONS))})
+                    AND trim(actor) = ''
                     AND (target LIKE 'period:%' AND CAST(substr(target,8) AS INTEGER) IN ({placeholders}))
                     GROUP BY action ORDER BY cnt DESC""",
                 (*_CLEARING_ACTIONS, *period_ids),
@@ -97,7 +112,30 @@ def clearing_action_summary(authorization: AuthHeader, trade_date: str | None = 
             rows = conn.execute(
                 f"""SELECT action, COUNT(*) cnt FROM audit_logs
                     WHERE action IN ({",".join("?"*len(_CLEARING_ACTIONS))})
+                    AND trim(actor) <> ''
                     GROUP BY action ORDER BY cnt DESC""",
                 tuple(_CLEARING_ACTIONS),
             ).fetchall()
-    return {"items": [dict(r) for r in rows], "trade_date": trade_date}
+            unattributed = conn.execute(
+                f"""SELECT action, COUNT(*) cnt FROM audit_logs
+                    WHERE action IN ({",".join("?"*len(_CLEARING_ACTIONS))})
+                    AND trim(actor) = ''
+                    GROUP BY action ORDER BY cnt DESC""",
+                tuple(_CLEARING_ACTIONS),
+            ).fetchall()
+    unattributed_items = [dict(r) for r in unattributed]
+    return {
+        "items": [dict(r) for r in rows],
+        "trade_date": trade_date,
+        # 空操作者不计入已审动作；单列未归属，禁与已审计数混同。
+        "unattributed": sum(it["cnt"] for it in unattributed_items),
+        "unattributed_actions": unattributed_items,
+    }
+
+
+@router.get("/api/audit/settlement_links")
+def settlement_links(authorization: AuthHeader, period_id: int | None = None):
+    """审计操作者栏 vs 结算正式行对账：空操作者显形「缺操作者」，禁假通。"""
+    require_user(authorization)
+    with connect() as conn:
+        return settlement_audit_links(conn, period_id)

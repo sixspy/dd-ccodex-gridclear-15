@@ -594,3 +594,24 @@ select {
 .compact th {
   padding: 0.4rem 0.5rem;
 }
+/* gridclear-15：空操作者显形，禁以占位符洗成已审 */
+.audit-feed li.unattributed,
+.data-table tr.unattributed {
+  border-left: 3px solid var(--warn);
+  background: rgba(255, 200, 87, 0.06);
+}
+
+.actor-missing {
+  color: var(--warn);
+  letter-spacing: 0.02em;
+}
+
+.pill.ok {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+.pill.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}

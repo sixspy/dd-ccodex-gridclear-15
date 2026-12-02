@@ -24,6 +24,15 @@
 | trader | bid123 | 申报员 |
 | viewer | view123 | 只读 |
 
+## gridclear-15：无操作者审计禁落正式结算
+
+- **写法择定**：甲（操作者落审计与结算正式行同事务；缺操作者事务失败、正式结算表无新行）。乙（影子待审匣）未采纳，禁混写。
+- **卡位**：正式结算 / 草案升正前抢 `审计结算卡位:period:<id>`（`row_locks` 唯一键）。胜方卡位常驻；败方只记「争用失败」痕，正式结算禁写。
+- **审计对账**：`GET /api/audit/settlement_links` 把空操作者显形为「缺操作者」，`/api/audit/logs` 保留空串原值并附 `actor_missing`；`clearing_summary` 空操作者单列 `unattributed`，不计入已审动作。
+- **册**：`tests/gc_f15_audit_actor.py`（结算脏账）· `tests/gc_f15_mirage_audit.py`（审计假通）· `tests/gc_f15_race_audit.py`（争用，压迫 >110）。
+- **压测**：`python scripts/race_gc_f15_audit_pay.py --target 120 --db /tmp/race.db`（必用临时库，勿写 `data/`）。
+
+
 ## 一键起栈
 
 ```bash
